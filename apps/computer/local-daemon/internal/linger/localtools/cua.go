@@ -320,12 +320,12 @@ func buildRunActionsTool(goos string) tool {
 		names = slices.DeleteFunc(names, func(n string) bool { return n == "invoke_menu" })
 	}
 	if goos == "darwin" || goos == "windows" {
-		names = append(names, "wait_for")
+		names = append(names, "wait_for", "expect")
 	}
 	step := map[string]any{"type": "object", "properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}}, "required": []string{"tool"}}
-	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. A step may also be wait_for to wait for async UI before the next input. Steps keep their tokens valid for the next steps; a token from an older read is refused. Pass read with get_window_state arguments such as {pid, window_id, include_screenshot: true} to attach a final screenshot."
+	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. A step may also be wait_for to wait for async UI before the next input, or expect to assert that a condition holds and fail the batch with the completed prefix when it does not. Steps keep their tokens valid for the next steps; a token from an older read is refused. Pass read with get_window_state arguments such as {pid, window_id, include_screenshot: true} to attach a final screenshot."
 	if goos == "darwin" {
-		batchDescription = "Runs one or more planned inputs in one call, for example cmd+shift+g, type a path and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order and stops at the first failed step and says which steps ran. Inputs keep the read's tokens valid, so later steps can use them; a token from an older read is refused, and a step with role and name is found when it runs. Steps report only whether they were sent. The call then reads the window once and returns what changed: by default the last step's window, or the app's focused window when that step names none; pass read with get_window_state arguments, such as {pid, window_id, query}, to read another window."
+		batchDescription = "Runs one or more planned inputs in one call, for example cmd+shift+g, type a path and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order and stops at the first failed step and says which steps ran. Inputs keep the read's tokens valid, so later steps can use them; a token from an older read is refused, and a step with role and name is found when it runs. Steps report only whether they were sent. The call then reads the window once and returns what changed: by default the last step's window, or the app's focused window when that step names none; pass read with get_window_state arguments, such as {pid, window_id, query}, to read another window. A step may be wait_for to wait for async UI, or expect to assert a condition and fail the batch with the completed prefix when it does not hold."
 	}
 	batchProperties := map[string]any{"actions": map[string]any{"type": "array", "minItems": 1, "maxItems": maxBatchActions, "items": step}}
 	if goos == "darwin" || goos == "windows" {
@@ -2913,8 +2913,8 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	batchTargetPID := 0
 	for i, step := range params.Actions {
 		names[i], _ = step["tool"].(string)
-		if names[i] != "wait_for" && (!inputTools[names[i]] || (runtime.GOOS != "darwin" && names[i] == "invoke_menu")) {
-			return nil, fmt.Errorf("step %d: tool must be one of the window input tools or wait_for", i+1)
+		if names[i] != "wait_for" && names[i] != "expect" && (!inputTools[names[i]] || (runtime.GOOS != "darwin" && names[i] == "invoke_menu")) {
+			return nil, fmt.Errorf("step %d: tool must be one of the window input tools, wait_for or expect", i+1)
 		}
 		delete(step, "tool")
 		for key := range step {
@@ -2975,7 +2975,25 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 			escalated:    &batchEscalated,
 		})
 		encoded, _ := json.Marshal(arguments)
-		result, err := c.call(stepCtx, name, encoded)
+		retries := 0
+		var result json.RawMessage
+		var err error
+		for {
+			result, err = c.call(stepCtx, name, encoded)
+			// errNotSent is the driver's proof that no input was delivered.
+			// Only that class is safe to replay; an unknown or sent step is not.
+			if err == nil || !shouldRetryUnsent(err, retries) {
+				break
+			}
+			retries++
+			if sleepErr := sleepContext(ctx, inputSettle); sleepErr != nil {
+				return nil, fmt.Errorf("Step %d was not sent; waiting to retry was interrupted: %w", first+1, sleepErr)
+			}
+		}
+		if err == nil && retries > 0 {
+			note, _ := json.Marshal(map[string]string{"type": "text", "text": fmt.Sprintf("Step %d was retried %d time(s) after the driver confirmed the earlier attempts sent no input.", first+1, retries)})
+			reports = append(reports, note)
+		}
 		steps := fmt.Sprintf("Step %d", first+1)
 		if last > first {
 			steps = fmt.Sprintf("Steps %d-%d", first+1, last+1)
@@ -3024,11 +3042,11 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	}
 	var target map[string]any
 	for i, step := range params.Actions {
-		if names[i] == "wait_for" {
+		if names[i] == "wait_for" || names[i] == "expect" {
 			encoded, _ := json.Marshal(step)
 			result, err := c.waitFor(ctx, encoded)
 			if err != nil {
-				return nil, fmt.Errorf("Steps 1-%d completed; step %d wait_for failed: %w", i, i+1, err)
+				return nil, fmt.Errorf("Steps 1-%d completed; step %d %s failed: %w", i, i+1, names[i], err)
 			}
 			reports = append(reports, result)
 			first = i + 1
@@ -5361,6 +5379,15 @@ func (c *cuaSession) close() error {
 }
 
 const maxBatchActions = 20
+
+// maxUnsentRetries bounds replay of steps the driver proved it did not send.
+const maxUnsentRetries = 2
+
+// shouldRetryUnsent permits a replay only when the driver proved the step sent
+// nothing. Unknown, failed-after-send and refused outcomes are never replayed.
+func shouldRetryUnsent(err error, retries int) bool {
+	return errors.Is(err, errNotSent) && retries < maxUnsentRetries
+}
 
 func schema(properties map[string]any, required ...string) json.RawMessage {
 	if properties == nil {

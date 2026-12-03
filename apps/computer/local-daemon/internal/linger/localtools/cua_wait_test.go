@@ -2,6 +2,8 @@ package localtools
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -77,7 +79,24 @@ func TestBuildWaitForTool(t *testing.T) {
 		t.Fatalf("tool = %+v", tool)
 	}
 	runActions := buildRunActionsTool("darwin")
-	if !strings.Contains(string(runActions.InputSchema), `"wait_for"`) {
-		t.Fatalf("run_actions does not accept wait_for: %s", runActions.InputSchema)
+	for _, step := range []string{`"wait_for"`, `"expect"`} {
+		if !strings.Contains(string(runActions.InputSchema), step) {
+			t.Fatalf("run_actions does not accept %s: %s", step, runActions.InputSchema)
+		}
+	}
+}
+
+func TestShouldRetryUnsent(t *testing.T) {
+	if !shouldRetryUnsent(fmt.Errorf("wrapped: %w", errNotSent), 0) {
+		t.Fatal("a first unsent step was not retried")
+	}
+	if !shouldRetryUnsent(errNotSent, maxUnsentRetries-1) {
+		t.Fatal("the last retry was refused")
+	}
+	if shouldRetryUnsent(errNotSent, maxUnsentRetries) {
+		t.Fatal("an unsent step exceeded the retry bound")
+	}
+	if shouldRetryUnsent(errOutcomeUnknown, 0) || shouldRetryUnsent(errors.New("sent"), 0) {
+		t.Fatal("a non-unsent step was retried")
 	}
 }
