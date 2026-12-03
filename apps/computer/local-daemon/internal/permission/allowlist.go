@@ -29,6 +29,7 @@ var readOnlyLocalTools = map[string]bool{
 	"mcp__browser__browser_navigate_back":    true,
 	"mcp__computer__list_windows":            true,
 	"mcp__computer__get_window_state":        true,
+	"mcp__computer__wait_for":                true,
 	"mcp__computer__clipboard_read":          true,
 	"mcp__computer__scroll":                  true,
 	"mcp__computer__move_cursor":             true,
