@@ -300,6 +300,7 @@ func (m *Manager) openCuaWithCatalog(ctx context.Context, op *operation, needCat
 	}
 	tools = append(tools, buildRunActionsTool(runtime.GOOS))
 	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		tools = append(tools, buildWaitForTool())
 		tools = append(tools, tool{Name: "report_blocker", Description: reportBlockerDescription, InputSchema: reportBlockerSchema()})
 	}
 	if runtime.GOOS == "windows" {
@@ -318,8 +319,11 @@ func buildRunActionsTool(goos string) tool {
 	if goos != "darwin" {
 		names = slices.DeleteFunc(names, func(n string) bool { return n == "invoke_menu" })
 	}
+	if goos == "darwin" || goos == "windows" {
+		names = append(names, "wait_for")
+	}
 	step := map[string]any{"type": "object", "properties": map[string]any{"tool": map[string]any{"type": "string", "enum": names}}, "required": []string{"tool"}}
-	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. Steps keep their tokens valid for the next steps; a token from an older read is refused. Pass read with get_window_state arguments such as {pid, window_id, include_screenshot: true} to attach a final screenshot."
+	batchDescription := "Preferred for two or more inputs you can already plan on one get_window_state snapshot, for example set a field, click Save and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order, stops at the first failed step and says which steps ran, then reads the last step's window once, as one input does. A step may also be wait_for to wait for async UI before the next input. Steps keep their tokens valid for the next steps; a token from an older read is refused. Pass read with get_window_state arguments such as {pid, window_id, include_screenshot: true} to attach a final screenshot."
 	if goos == "darwin" {
 		batchDescription = "Runs one or more planned inputs in one call, for example cmd+shift+g, type a path and press Return. Each step names an input tool with its usual arguments, such as pid, window_id and element_token. Runs the steps in order and stops at the first failed step and says which steps ran. Inputs keep the read's tokens valid, so later steps can use them; a token from an older read is refused, and a step with role and name is found when it runs. Steps report only whether they were sent. The call then reads the window once and returns what changed: by default the last step's window, or the app's focused window when that step names none; pass read with get_window_state arguments, such as {pid, window_id, query}, to read another window."
 	}
@@ -332,6 +336,23 @@ func buildRunActionsTool(goos string) tool {
 		batchProperties["read"] = map[string]any{"type": "object", "description": desc}
 	}
 	return tool{Name: "run_actions", Description: batchDescription, InputSchema: schema(batchProperties, "actions")}
+}
+
+func buildWaitForTool() tool {
+	return tool{
+		Name:        "wait_for",
+		Description: "Waits until a window shows text or an element, or no longer shows them, then returns the window's current state. Read-only: it sends no input. It replaces the window snapshot, so use the returned state's tokens next. Polls every interval_ms (default 250, max 2000) until timeout_ms (default 5000, max 30000). Use it after an input that opens a dialog or loads a page instead of sleeping and reading repeatedly. With absent: true, waits until the condition is gone.",
+		InputSchema: schema(map[string]any{
+			"pid":         map[string]any{"type": "integer", "description": "The target application's process id."},
+			"window_id":   map[string]any{"type": "number", "description": "The target window; omit for the app's focused window."},
+			"text":        map[string]any{"type": "string", "description": "Text to wait for in the window state, ignoring case."},
+			"role":        map[string]any{"type": "string", "description": "An accessibility role to wait for, such as AXButton."},
+			"name":        map[string]any{"type": "string", "description": "The element's name or label, ignoring case."},
+			"absent":      map[string]any{"type": "boolean", "description": "Wait until the condition is no longer present."},
+			"timeout_ms":  map[string]any{"type": "integer", "description": "Maximum wait in milliseconds, up to 30000."},
+			"interval_ms": map[string]any{"type": "integer", "description": "Poll interval in milliseconds, up to 2000."},
+		}, "pid"),
+	}
 }
 
 // macKeyDescriptions replace Cua's descriptions of the macOS key tools,
@@ -520,6 +541,8 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 		return c.checkPermissionsCall(ctx)
 	case "run_actions":
 		return c.runActions(ctx, args)
+	case "wait_for":
+		return c.waitFor(ctx, args)
 	case "report_blocker":
 		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 			return c.reportBlocker(args)
@@ -893,7 +916,7 @@ func (c *cuaSession) call(ctx context.Context, name string, args json.RawMessage
 }
 
 // cuaReadTools send no input.
-var cuaReadTools = map[string]bool{"list_windows": true, "get_window_state": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true, checkPermissionsTool: true, "report_blocker": true}
+var cuaReadTools = map[string]bool{"list_windows": true, "get_window_state": true, "wait_for": true, "get_desktop_state": true, "get_screen_size": true, "get_cursor_position": true, checkPermissionsTool: true, "report_blocker": true}
 
 // backgroundTools are the macOS inputs Cua delivers to the target app in the
 // background, without the front window or the clipboard. A double-click and
@@ -2888,16 +2911,26 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	names := make([]string, len(params.Actions))
 	allBackground := runtime.GOOS == "darwin"
 	batchTargetPID := 0
+	waitSeen := false
 	for i, step := range params.Actions {
 		names[i], _ = step["tool"].(string)
-		if !inputTools[names[i]] || (runtime.GOOS != "darwin" && names[i] == "invoke_menu") {
-			return nil, fmt.Errorf("step %d: tool must be one of the window input tools", i+1)
+		if names[i] != "wait_for" && (!inputTools[names[i]] || (runtime.GOOS != "darwin" && names[i] == "invoke_menu")) {
+			return nil, fmt.Errorf("step %d: tool must be one of the window input tools or wait_for", i+1)
 		}
 		delete(step, "tool")
 		for key := range step {
 			if key == "session" || strings.HasPrefix(key, "_") {
 				return nil, fmt.Errorf("step %d: %s is owned by the Computer", i+1, key)
 			}
+		}
+		if names[i] == "wait_for" {
+			encoded, _ := json.Marshal(step)
+			if _, err := decodeCuaWaitFor(encoded); err != nil {
+				return nil, fmt.Errorf("step %d: %w", i+1, err)
+			}
+			waitSeen = true
+		} else if waitSeen && step["element_token"] != nil {
+			return nil, fmt.Errorf("step %d: element_token was read before wait_for and is no longer valid; use role and name, or start a new batch from the state wait_for returned", i+1)
 		}
 		// All tokens in the batch were chosen before its first input.
 		if err := c.checkWindowToken(step); err != nil {
@@ -3001,6 +3034,34 @@ func (c *cuaSession) runActions(ctx context.Context, args json.RawMessage) (json
 	}
 	var target map[string]any
 	for i, step := range params.Actions {
+		if names[i] == "wait_for" {
+			encoded, _ := json.Marshal(step)
+			result, err := c.waitFor(ctx, encoded)
+			if err != nil {
+				steps := fmt.Sprintf("Step %d", i+1)
+				rest := ""
+				if i+1 < total {
+					rest = fmt.Sprintf(" Steps %d-%d were not sent.", i+2, total)
+				}
+				if i == 0 {
+					return nil, fmt.Errorf("%s was not sent: %w.%s", steps, err, rest)
+				}
+				return stopped(fmt.Sprintf("Steps 1-%d completed. Do not replay them. The wait step failed: %s.%s", i, err, rest))
+			}
+			var reply struct {
+				IsError bool              `json:"isError"`
+				Content []json.RawMessage `json:"content"`
+			}
+			if json.Unmarshal(result, &reply) != nil || reply.IsError {
+				return nil, fmt.Errorf("Steps 1-%d completed; the wait step returned an error", i)
+			}
+			reports = append(reports, reply.Content...)
+			first = i + 1
+			if step["pid"] != nil {
+				target = map[string]any{"pid": step["pid"], "window_id": step["window_id"], "session": c.label}
+			}
+			continue
+		}
 		if names[i] == "type_text" && i > 0 && (names[i-1] == "hotkey" || names[i-1] == "press_key") {
 			// A shortcut such as cmd+shift+n or cmd+shift+g opens the field
 			// the text is for a moment later; text sent before it lands in

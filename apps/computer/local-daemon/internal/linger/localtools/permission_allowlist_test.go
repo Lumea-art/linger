@@ -13,7 +13,7 @@ func TestPermissionReadOnlyToolsAreCatalogTools(t *testing.T) {
 	for _, name := range permission.ReadOnlyLocalToolNames() {
 		switch {
 		case strings.HasPrefix(name, "mcp__browser__") && browserTools[strings.TrimPrefix(name, "mcp__browser__")]:
-		case strings.HasPrefix(name, "mcp__computer__") && (cuaTools[strings.TrimPrefix(name, "mcp__computer__")] || name == "mcp__computer__"+checkPermissionsTool || name == "mcp__computer__report_blocker"):
+		case strings.HasPrefix(name, "mcp__computer__") && (cuaTools[strings.TrimPrefix(name, "mcp__computer__")] || name == "mcp__computer__wait_for" || name == "mcp__computer__"+checkPermissionsTool || name == "mcp__computer__report_blocker"):
 		default:
 			t.Errorf("%s is not a local tool", name)
 		}

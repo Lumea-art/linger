@@ -1353,7 +1353,7 @@ On macOS these tools show only the fields the Computer routes. They hide Cua's `
 Within `ui_exec`, scripts can call individual input methods. An input to a
 specified macOS window includes its next observation. Browser actions return
 a snapshot without Playwright's generated code transcript.
-`run_actions` sends each step as its own driver call, in order and without pauses, and stops at the first failed step.
+`run_actions` sends each step as its own driver call, in order, and stops at the first failed step. A `wait_for` step polls `get_window_state` for `text` or a `role`/`name` (or their absence with `absent: true`) before the next step; it is read-only, sends no input, and its timeout and interval are bounded. `wait_for` replaces the window snapshot, so later steps in the same batch cannot reuse an `element_token` read before it; target them by role and name or start a new batch from the returned state.
 On macOS it reads the window after the last step and returns the full tree
 when available. By default it reads the last step's window, or the
 application's focused window when that step gave no `window_id`; pass `read` to

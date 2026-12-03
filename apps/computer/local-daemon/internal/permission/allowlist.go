@@ -29,6 +29,7 @@ var readOnlyLocalTools = map[string]bool{
 	"mcp__browser__browser_navigate_back":    true,
 	"mcp__computer__list_windows":            true,
 	"mcp__computer__get_window_state":        true,
+	"mcp__computer__wait_for":                true,
 	"mcp__computer__clipboard_read":          true,
 	"mcp__computer__scroll":                  true,
 	"mcp__computer__move_cursor":             true,
@@ -85,7 +86,7 @@ func IsProtectedMacApp(bundleID string) bool {
 func ReadOnlyLocalToolNames() []string {
 	names := make([]string, 0, len(readOnlyLocalTools)+1)
 	for name := range readOnlyLocalTools {
-		if name == "mcp__computer__bring_to_front" && runtime.GOOS == "linux" {
+		if runtime.GOOS == "linux" && (name == "mcp__computer__bring_to_front" || name == "mcp__computer__wait_for") {
 			continue
 		}
 		names = append(names, name)
@@ -99,7 +100,7 @@ func ReadOnlyLocalToolNames() []string {
 // ReadOnlyLocalTool reports whether the call is one of the Daemon's own
 // read-only local tools. input is the tool input as JSON.
 func ReadOnlyLocalTool(tool, input string) bool {
-	if tool == "mcp__computer__bring_to_front" && runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" && (tool == "mcp__computer__bring_to_front" || tool == "mcp__computer__wait_for") {
 		return false
 	}
 	if readOnlyLocalTools[tool] {
